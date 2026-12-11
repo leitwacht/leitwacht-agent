@@ -617,6 +617,11 @@ func runEventLoop(
 			}
 			dispatch(ctx, h, ev)
 		case <-reconcile.C:
+			// Release pods whose sandbox-die event was lost (their cgroup is
+			// gone), so the pod-level link and eBPF objects do not outlive
+			// them.
+			mgr.ReapStalePodSandboxes()
+
 			if lister == nil {
 				continue
 			}

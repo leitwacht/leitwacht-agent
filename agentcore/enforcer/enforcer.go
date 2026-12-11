@@ -176,14 +176,35 @@ type NetnsContext struct {
 	// until refcount teardown. A later sandbox die or SandboxChanged must
 	// not release it a second time.
 	podRefReleased bool
-	podCgroupLink  CgroupLink
-	podCgroupID    uint64
-	podUID         string
-	sandboxID      string
+	// podRefBackstop records that podRefReleased was set by the backstop
+	// (which keeps the link for a possible late build container) rather than
+	// by the sandbox's own die; only the former may be re-acquired.
+	podRefBackstop bool
+	// podCgroupLink is the pod-level link. Single owner: it is stored and
+	// swapped only by attachPodLink and closed only by whoever swapped it
+	// out, or by teardownNetnsContext. Protected by Manager.mu.
+	podCgroupLink CgroupLink
+	podCgroupID   uint64
+	// podCgroupPath is the pod cgroup the link is attached to; the stale
+	// sandbox sweep stats it to notice a pod whose die event was lost.
+	podCgroupPath string
+	// podMissed counts consecutive sweeps that found the pod cgroup gone.
+	podMissed int
+	podUID    string
+	sandboxID string
+
+	// containerLinks mirrors every per-container cgroup link by container
+	// ID so teardownNetnsContext can assert none is left open. Protected by
+	// Manager.mu.
+	containerLinks map[string]CgroupLink
 
 	ready    chan struct{}
 	initErr  error
 	tornDown bool // protected by Manager.mu — prevents double teardown from deferred goroutines
+	// closed is set (under Manager.mu) by the first teardownNetnsContext;
+	// later calls are no-ops, and a link attach that finds it set closes
+	// the link it just created instead of storing it on a dead context.
+	closed bool
 
 	// DNS bucket flush goroutine coordination.
 	dnsFlushStarted atomic.Bool
@@ -547,7 +568,19 @@ func NewManager(
 // Attach sets up enforcement for a container. Sibling containers in the same
 // pod (same netns) share a single NetnsContext (DNS proxy, nftables, eBPF
 // objects) but each get their own cgroup attachment and ViolationRecorder.
-func (m *Manager) Attach(_ context.Context, info ContainerInfo, pid int, pol *policy.ResolvedPolicy) (*Enforcer, error) {
+func (m *Manager) Attach(ctx context.Context, info ContainerInfo, pid int, pol *policy.ResolvedPolicy) (*Enforcer, error) {
+	// The shared context can be torn down by its grace timer between being
+	// found and being linked; the failed attempt rolled itself back, so
+	// retry once against a fresh context.
+	e, err := m.attachOnce(ctx, info, pid, pol)
+	if errors.Is(err, errNetnsGone) {
+		e, err = m.attachOnce(ctx, info, pid, pol)
+	}
+
+	return e, err
+}
+
+func (m *Manager) attachOnce(_ context.Context, info ContainerInfo, pid int, pol *policy.ResolvedPolicy) (*Enforcer, error) {
 	if pol.Action == "allow" {
 		m.logger.Info("skipping enforcement (allow mode)", "container_id", truncID(info.ContainerID))
 
@@ -661,6 +694,8 @@ func (m *Manager) Attach(_ context.Context, info ContainerInfo, pid int, pol *po
 		}
 	}
 
+	gone := nctx.tornDown || nctx.closed
+
 	m.addNetnsMember(nctx, info.ContainerID, pol)
 
 	if !created {
@@ -670,6 +705,15 @@ func (m *Manager) Attach(_ context.Context, info ContainerInfo, pid int, pol *po
 		m.reconcileNetnsPolicy(nctx)
 	}
 	m.mu.Unlock()
+
+	// The grace timer tore the context down between lookup and here: the
+	// rule installs above hit a closed handle. Retry on a fresh context
+	// rather than reporting an ordinary failure (or running unmonitored).
+	if gone {
+		m.rollbackFailedAttach(info.ContainerID, nctx, created, netnsIno, releaseSlot)
+
+		return nil, errNetnsGone
+	}
 
 	// In block mode a deny that did not reach the datapath is a permitted
 	// destination the operator asked to block: fail the attach so the
@@ -722,8 +766,8 @@ func (m *Manager) rollbackFailedAttach(
 		m.reconcileNetnsPolicy(nctx)
 	}
 
-	if created && netnsIno != 0 {
-		delete(m.netnsContexts, netnsIno)
+	if created {
+		m.forgetNetnsLocked(nctx)
 	}
 	m.mu.Unlock()
 
@@ -879,6 +923,17 @@ func policyFingerprint(pol *policy.ResolvedPolicy) string {
 // container starts later and calls Attach, it joins this existing NetnsContext
 // and swaps in the real policy.
 func (m *Manager) PrepareNetns(containerID string, pid int, cgroupPath string) error {
+	// Retry once if the grace timer tore the shared context down mid-attach
+	// (the failed attempt rolled itself back).
+	err := m.prepareNetnsOnce(containerID, pid, cgroupPath)
+	if errors.Is(err, errNetnsGone) {
+		err = m.prepareNetnsOnce(containerID, pid, cgroupPath)
+	}
+
+	return err
+}
+
+func (m *Manager) prepareNetnsOnce(containerID string, pid int, cgroupPath string) error {
 	netnsIno, netnsErr := m.platform.NetnsInode(pid)
 	if netnsErr != nil {
 		return fmt.Errorf("netns inode lookup: %w", netnsErr)
@@ -942,10 +997,6 @@ func (m *Manager) PrepareNetns(containerID string, pid int, cgroupPath string) e
 		m.mu.Unlock()
 
 		if created {
-			m.mu.Lock()
-			delete(m.netnsContexts, netnsIno)
-			m.mu.Unlock()
-
 			m.teardownNetnsContext(nctx)
 		}
 
@@ -953,8 +1004,17 @@ func (m *Manager) PrepareNetns(containerID string, pid int, cgroupPath string) e
 	}
 
 	m.mu.Lock()
+	_, slotHeld := m.enforcers[containerID]
 	m.enforcers[containerID] = e
 	m.mu.Unlock()
+
+	if !slotHeld {
+		// Detached while the attach was in flight: release the orphan.
+		m.logger.Warn("sibling detached during attach; releasing", "container_id", truncID(containerID))
+		m.Detach(containerID)
+
+		return nil
+	}
 
 	// The sibling's attach (or the pod link on a pod-attached netns) is
 	// live: arm the DNS attach-liveness signal. leitwacht-initc is such a
@@ -1032,11 +1092,9 @@ func (m *Manager) acquireOrCreateNetnsContext(
 
 		close(nctx.ready)
 
-		if netnsIno != 0 {
-			m.mu.Lock()
-			delete(m.netnsContexts, netnsIno)
-			m.mu.Unlock()
-		}
+		m.mu.Lock()
+		m.forgetNetnsLocked(nctx)
+		m.mu.Unlock()
 
 		return nil, true, initErr
 	}
@@ -1052,8 +1110,21 @@ func (m *Manager) acquireOrCreateNetnsContext(
 // credwatch/proc_mem entries. Common to both creator and joiner paths in Attach.
 func (m *Manager) finalizeAttach(info ContainerInfo, e *Enforcer, nctx *NetnsContext) {
 	m.mu.Lock()
+	_, slotHeld := m.enforcers[info.ContainerID]
 	m.enforcers[info.ContainerID] = e
 	m.mu.Unlock()
+
+	if !slotHeld {
+		// A die event detached the container while its attach was in
+		// flight (Detach saw the nil sentinel and returned). The attach
+		// we just completed is for a dead container: release it now
+		// rather than leaving an enforcer, its refcount and its cgroup
+		// link behind until the reconcile loop notices.
+		m.logger.Warn("container detached during attach; releasing", "container_id", truncID(info.ContainerID))
+		m.Detach(info.ContainerID)
+
+		return
+	}
 
 	// Store project metadata so siblings without CI_PROJECT_PATH
 	// (init-permissions, helper containers) can inherit job attribution.
@@ -1729,6 +1800,10 @@ func (m *Manager) attachEnforcer(info ContainerInfo, pid int, pol *policy.Resolv
 
 		cgroupLink, attachErr = nctx.ebpf.AttachCgroup(cgroupPath)
 		if attachErr != nil {
+			if m.netnsGone(nctx) {
+				return nil, errNetnsGone
+			}
+
 			return nil, fmt.Errorf("attach cgroup: %w", attachErr)
 		}
 	}
@@ -1736,12 +1811,33 @@ func (m *Manager) attachEnforcer(info ContainerInfo, pid int, pol *policy.Resolv
 	// Get the cgroup ID for attribution.
 	cgID, err := m.platform.CgroupID(cgroupPath)
 	if err != nil {
-		if cgroupLink != nil {
-			_ = cgroupLink.Close()
-		}
+		closeLink(cgroupLink)
 
 		return nil, fmt.Errorf("get cgroup id: %w", err)
 	}
+
+	// Take the reference (and register the per-container link) under the
+	// Manager lock, after all fallible ops. If the grace timer or DetachAll
+	// tore the context down while we were attaching, the link we just made
+	// would be stored on a dead context nobody closes: close it here.
+	m.mu.Lock()
+	if nctx.tornDown || nctx.closed {
+		m.mu.Unlock()
+		closeLink(cgroupLink)
+
+		return nil, errNetnsGone
+	}
+
+	nctx.refcount++
+
+	if cgroupLink != nil {
+		if nctx.containerLinks == nil {
+			nctx.containerLinks = make(map[string]CgroupLink)
+		}
+
+		nctx.containerLinks[info.ContainerID] = cgroupLink
+	}
+	m.mu.Unlock()
 
 	recorder := NewViolationRecorder(nctx.dnsCache)
 	recorder.SetEnvNamesEnricher(m.EnvNamesFn)
@@ -1751,11 +1847,6 @@ func (m *Manager) attachEnforcer(info ContainerInfo, pid int, pol *policy.Resolv
 	nctx.cgroupRecorders[cgID] = recorder
 	nctx.pids[info.ContainerID] = pid
 	nctx.mu.Unlock()
-
-	// Increment refcount under Manager lock (after all fallible ops).
-	m.mu.Lock()
-	nctx.refcount++
-	m.mu.Unlock()
 
 	// Cgroup IDs to register in the LSM + DNS-PID BPF maps. Always
 	// includes the BPF attach point (scope) inode. When scope-stripping
@@ -2090,10 +2181,7 @@ func (m *Manager) deferredTeardown(nctx *NetnsContext) {
 
 	nctx.tornDown = true
 
-	if nctx.inode != 0 {
-		delete(m.netnsContexts, nctx.inode)
-	}
-
+	m.forgetNetnsLocked(nctx)
 	m.mu.Unlock()
 
 	// Stop DNS bucket flush goroutine if still running (grace period expired).
@@ -2114,7 +2202,69 @@ func (m *Manager) deferredTeardown(nctx *NetnsContext) {
 	m.teardownNetnsContext(nctx)
 }
 
+// errNetnsGone reports that the netns context was torn down while an attach
+// was in flight; callers retry against a fresh context or fail the attach.
+var errNetnsGone = errors.New("netns context torn down during attach")
+
+// netnsGone reports whether nctx was torn down (or is being).
+func (m *Manager) netnsGone(nctx *NetnsContext) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return nctx.tornDown || nctx.closed
+}
+
+// closeLink closes a cgroup link, swallowing errors (ENOENT when the kernel
+// already detached it because the cgroup is gone — nothing actionable).
+func closeLink(l CgroupLink) {
+	if l != nil {
+		_ = l.Close()
+	}
+}
+
+// forgetNetnsLocked removes nctx from the netns map, but only if the map
+// still points at it: a newer context for a recycled inode must survive.
+// Caller holds Manager.mu.
+func (m *Manager) forgetNetnsLocked(nctx *NetnsContext) {
+	if nctx.inode != 0 && m.netnsContexts[nctx.inode] == nctx {
+		delete(m.netnsContexts, nctx.inode)
+	}
+}
+
+// teardownNetnsContext releases everything the context owns. Idempotent:
+// the first caller wins (nctx.closed), so the double-teardown paths (attach
+// rollback racing the grace timer, DetachAll racing a die) cannot close the
+// eBPF handle twice or delete a recycled inode's new context.
+//
+// Invariant: when it returns, no cgroup link or eBPF handle of this context
+// is open. Any link still set at this point is a bug elsewhere (an open
+// bpf_link outlives its cgroup and pins the program and its maps), so it is
+// closed here and reported, degrading a regression to a log line.
 func (m *Manager) teardownNetnsContext(nctx *NetnsContext) {
+	m.mu.Lock()
+	if nctx.closed {
+		m.mu.Unlock()
+
+		return
+	}
+
+	nctx.closed = true
+	nctx.tornDown = true
+	m.forgetNetnsLocked(nctx)
+
+	podLink := nctx.podCgroupLink
+	nctx.podCgroupLink = nil
+	strays := nctx.containerLinks
+	nctx.containerLinks = nil
+	m.mu.Unlock()
+
+	// Remove the nftables redirect first: it targets primaryPID's netns, and
+	// the PID can be reused once the pod is gone. Skip it unless that PID
+	// still lives in this context's netns.
+	if ino, err := m.platform.NetnsInode(nctx.primaryPID); err == nil && (nctx.inode == 0 || ino == nctx.inode) {
+		_ = m.platform.RemoveDNSRedirect(nctx.primaryPID)
+	}
+
 	if nctx.dnsProxy != nil {
 		nctx.dnsProxy.Stop()
 	}
@@ -2127,15 +2277,14 @@ func (m *Manager) teardownNetnsContext(nctx *NetnsContext) {
 		nctx.stopRingbuf()
 	}
 
-	// Close pod-cgroup link before the eBPF handle. Errors (e.g., ENOENT
-	// when the kernel already cleaned up because the pod cgroup was
-	// deleted) are swallowed — there's nothing actionable.
-	if nctx.podCgroupLink != nil {
-		_ = nctx.podCgroupLink.Close()
-		nctx.podCgroupLink = nil
-	}
+	// Close links before the eBPF handle.
+	closeLink(podLink)
 
-	_ = m.platform.RemoveDNSRedirect(nctx.primaryPID)
+	for id, l := range strays {
+		m.logger.Warn("netns teardown found an open container cgroup link; closing",
+			"netns_inode", nctx.inode, "handle", "container_cgroup_link", "container_id", truncID(id))
+		closeLink(l)
+	}
 
 	if nctx.ebpf != nil {
 		_ = nctx.ebpf.Close()
@@ -2173,6 +2322,7 @@ func (m *Manager) Detach(containerID string) *DetachResult {
 	nctx := e.ctx
 	nctx.refcount--
 	teardown := nctx.refcount == 0
+	delete(nctx.containerLinks, containerID)
 
 	// Reverse this container's contribution to the eBPF deny map so a
 	// later sibling with a different policy doesn't inherit it. Done
@@ -2207,8 +2357,8 @@ func (m *Manager) Detach(containerID string) *DetachResult {
 		go m.deferredTeardown(nctx)
 
 		teardown = false // defer teardown, don't do it inline
-	} else if teardown && nctx.inode != 0 {
-		delete(m.netnsContexts, nctx.inode)
+	} else if teardown {
+		m.forgetNetnsLocked(nctx)
 	}
 
 	// Also clean up cgroup-to-container mappings while we hold m.mu.
@@ -2289,9 +2439,7 @@ func (m *Manager) Detach(containerID string) *DetachResult {
 	}
 
 	// Close this container's cgroup link.
-	if e.cgroupLink != nil {
-		_ = e.cgroupLink.Close()
-	}
+	closeLink(e.cgroupLink)
 
 	// Unregister recorder from shared context.
 	nctx.mu.Lock()

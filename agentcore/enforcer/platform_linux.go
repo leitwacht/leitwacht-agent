@@ -397,12 +397,20 @@ type linuxEBPFHandle struct {
 
 // linuxCgroupLink wraps a single cgroup attachment.
 type linuxCgroupLink struct {
+	mu   sync.Mutex
 	link link.Link
 }
 
+// Close detaches the link. Idempotent: the first call closes the bpf_link
+// fd, later calls are no-ops.
 func (l *linuxCgroupLink) Close() error {
-	if l.link != nil {
-		err := l.link.Close()
+	l.mu.Lock()
+	lk := l.link
+	l.link = nil
+	l.mu.Unlock()
+
+	if lk != nil {
+		err := lk.Close()
 		if err != nil {
 			return fmt.Errorf("close cgroup link: %w", err)
 		}

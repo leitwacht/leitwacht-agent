@@ -111,6 +111,25 @@ failure cannot mass-detach live containers. Only the containerd watcher
 implements the running-set query (`RunningContainerIDs`); other runtimes
 get no reconcile.
 
+### Stale pod sandboxes (`ReapStalePodSandboxes`)
+
+The same tick also calls `Manager.ReapStalePodSandboxes()`, independent of
+the runtime listing. A pause-container exit that never reaches the manager
+as `pod_sandbox_die` (for example routed as a plain `die`, which finds no
+enforcer) would leave the sandbox's netns reference held forever: the pod
+cgroup link and the per-netns eBPF collection, including its preallocated
+maps, outlive the pod as kernel memory charged to the agent. The sweep
+`stat`s each attached sandbox's pod cgroup and releases the sandbox
+reference after two consecutive sweeps find it gone, or find a different
+cgroup ID under the same path. Only `ENOENT`/`ENOTDIR` count as gone; any
+other error (permissions, I/O) is logged at debug level and never releases.
+The release goes through the normal die path, so containers still attached
+keep the context alive until they detach.
+
+Every agent that embeds the manager must call `ReapStalePodSandboxes()` on
+a periodic tick; the CE daemon does it in its reconcile loop, and the EE
+agent needs its own call. Without it a lost sandbox die leaks until restart.
+
 ## Shutdown order
 
 On context cancellation the loop calls, in order: `Handler.Shutdown`

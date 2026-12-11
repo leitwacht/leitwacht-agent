@@ -49,6 +49,19 @@ type fakePlatform struct {
 	// Kept out of those slices so the ordering assertions can stay
 	// written in terms of plain "ip:port" strings.
 	ipPrio map[string]uint32
+
+	// openLinks / openHandles count cgroup links and eBPF collections that
+	// were created and not yet closed. A closed link or handle only counts
+	// once (Close is idempotent), so any non-zero value after every
+	// container and sandbox is gone is a leak.
+	// flagMu serialises the plain-bool writes below when several netns
+	// contexts are torn down concurrently (grace timers).
+	flagMu      sync.Mutex
+	openLinks   atomic.Int64
+	openHandles atomic.Int64
+	// attachHook, when set, runs inside every AttachCgroup call before the
+	// link exists (it may block to hold an attach in flight).
+	attachHook func(path string)
 }
 
 func (f *fakePlatform) recordPrio(entry string, prio uint32) {
@@ -94,7 +107,9 @@ func (f *fakePlatform) SetupDNSRedirect(_ int) error {
 }
 
 func (f *fakePlatform) RemoveDNSRedirect(_ int) error {
+	f.flagMu.Lock()
 	f.redirectRemoved = true
+	f.flagMu.Unlock()
 	return nil
 }
 
@@ -104,6 +119,7 @@ func (f *fakePlatform) LoadEBPF(_ bool, _ []net.IPNet) (EBPFHandle, error) {
 	}
 	f.ebpfLoaded = true
 	f.loadCount++
+	f.openHandles.Add(1)
 	return &fakeEBPFHandle{platform: f}, nil
 }
 
@@ -120,6 +136,7 @@ type fakeEBPFHandle struct {
 	mu          sync.Mutex // guards attachCount (AttachCgroup runs from concurrent events)
 	platform    *fakePlatform
 	attachCount int
+	closed      bool // guarded by mu
 	auditMode   bool // last mode set via SetMode
 	modeUpdated bool // true after SetMode is called
 	// ringbufAuditSrc is the live audit-mode cell captured by
@@ -193,14 +210,18 @@ func (h *fakeEBPFHandle) StartRingbufReader(
 	return func() {}, nil
 }
 
-func (h *fakeEBPFHandle) AttachCgroup(_ string) (CgroupLink, error) {
+func (h *fakeEBPFHandle) AttachCgroup(path string) (CgroupLink, error) {
+	if h.platform.attachHook != nil {
+		h.platform.attachHook(path)
+	}
 	if h.platform.attachCgroupErr != nil {
 		return nil, h.platform.attachCgroupErr
 	}
 	h.mu.Lock()
 	h.attachCount++
 	h.mu.Unlock()
-	return &fakeCgroupLink{}, nil
+	h.platform.openLinks.Add(1)
+	return &fakeCgroupLink{platform: h.platform}, nil
 }
 
 func (h *fakeEBPFHandle) SetMode(audit bool) error {
@@ -211,7 +232,16 @@ func (h *fakeEBPFHandle) SetMode(audit bool) error {
 }
 
 func (h *fakeEBPFHandle) Close() error {
+	h.platform.flagMu.Lock()
 	h.platform.ebpfClosed = true
+	h.platform.flagMu.Unlock()
+	h.mu.Lock()
+	first := !h.closed
+	h.closed = true
+	h.mu.Unlock()
+	if first {
+		h.platform.openHandles.Add(-1)
+	}
 	return nil
 }
 
@@ -277,11 +307,18 @@ func (h *fakeEBPFHandle) sockKnownCount() int {
 
 // fakeCgroupLink tracks cgroup link closes.
 type fakeCgroupLink struct {
-	closed bool
+	platform *fakePlatform
+	once     sync.Once
+	closed   atomic.Bool
 }
 
 func (l *fakeCgroupLink) Close() error {
-	l.closed = true
+	l.once.Do(func() {
+		l.closed.Store(true)
+		if l.platform != nil {
+			l.platform.openLinks.Add(-1)
+		}
+	})
 	return nil
 }
 

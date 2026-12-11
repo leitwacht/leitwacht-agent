@@ -1,8 +1,11 @@
 package enforcer
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"syscall"
 	"time"
 
 	"gitlab.com/leitwacht/leitwacht-agent/agentcore/policy"
@@ -66,6 +69,22 @@ func (m *Manager) AttachPodSandbox(info PodSandboxInfo) error {
 		return fmt.Errorf("sandbox pid %d: %w", info.PID, ErrNetnsInodeZero)
 	}
 
+	// A grace-timer teardown can win the race between finding the context
+	// and linking it; the context is then gone from the map, so retry once
+	// against a fresh one.
+	var attachErr error
+
+	for range 2 {
+		attachErr = m.attachPodSandboxOnce(netnsIno, podCgroup, info, start)
+		if !errors.Is(attachErr, errNetnsGone) {
+			return attachErr
+		}
+	}
+
+	return attachErr
+}
+
+func (m *Manager) attachPodSandboxOnce(netnsIno uint64, podCgroup string, info PodSandboxInfo, start time.Time) error {
 	// SandboxChanged + duplicate-ignore are caller-specific early returns:
 	// they need the existing-nctx state read under m.mu before deciding,
 	// which doesn't fit acquireOrCreateNetnsContext's "lookup-or-create"
@@ -93,13 +112,11 @@ func (m *Manager) AttachPodSandbox(info PodSandboxInfo) error {
 		// failure; a promoted-existing nctx still has real containers
 		// or other refcounts keeping it alive. acquireOrCreateNetnsContext
 		// returns the same nctx for both, so consult refcount instead
-		// of the created flag.
+		// of the created flag. teardownNetnsContext is idempotent and
+		// only unmaps nctx itself, so a pending grace timer or a recycled
+		// inode's newer context is unaffected.
 		m.mu.Lock()
 		shouldTeardown := nctx.refcount == 0
-
-		if shouldTeardown {
-			delete(m.netnsContexts, netnsIno)
-		}
 		m.mu.Unlock()
 
 		if shouldTeardown {
@@ -150,12 +167,15 @@ func (m *Manager) handleExistingPodSandbox(netnsIno uint64, podCgroup string, in
 	released := nctx.podRefReleased
 
 	if nctx.sandboxID == info.SandboxID {
-		if released {
-			// The backstop released this sandbox's reference but kept the
+		if released && nctx.podRefBackstop {
+			// The backstop released the sandbox's reference but kept the
 			// link (late build container, same sandbox): take the
 			// reference back so the sandbox's die releases it normally.
+			// A reference released by the sandbox's own die is not
+			// re-acquired: nothing would release it again.
 			nctx.refcount++
 			nctx.podRefReleased = false
+			nctx.podRefBackstop = false
 		}
 		m.mu.Unlock()
 		m.logger.Debug("duplicate pod_sandbox_start ignored", "sandbox_id", truncID(info.SandboxID))
@@ -165,69 +185,59 @@ func (m *Manager) handleExistingPodSandbox(netnsIno uint64, podCgroup string, in
 
 	// SandboxChanged: kubelet replaced the sandbox for this pod
 	// (network-config errors, OOM, systemd vs runtime fights). The new
-	// sandbox often shares the netns inode in practice; close the old
-	// pod link and re-attach at the re-derived pod cgroup. Recorder
-	// map state is preserved.
+	// sandbox often shares the netns inode in practice; re-attach at the
+	// re-derived pod cgroup. Recorder map state is preserved.
 	m.logger.Info("sandbox replaced for pod; re-attaching pod-level eBPF",
 		"pod_uid", info.PodUID,
 		"old_sandbox", nctx.sandboxID,
 		"new_sandbox", info.SandboxID,
 	)
-
-	oldLink := nctx.podCgroupLink
-	oldCgID := nctx.podCgroupID
 	m.mu.Unlock()
 
-	// Attach the new link BEFORE closing the old one (requires cgroup
-	// bpf_link multi-attach, Linux >= 5.7; the agent already needs links): closing first leaves
-	// a window with no egress filter on the pod cgroup while containers
-	// are running. Links are independently attachable to one cgroup, so the
-	// program briefly runs twice, which is harmless. On failure the old
-	// link and state stay in place, so the pod keeps its filter.
-	attachErr := m.attachPodLink(nctx, podCgroup, info)
-	if attachErr != nil {
-		return true, attachErr
-	}
-
-	// attachPodLink took a reference for the new sandbox. Release the
-	// replaced sandbox's here; without this release each SandboxChanged
-	// leaked one, so the netns context could never reach refcount 0 and
-	// was never torn down. The count never dips mid-replacement.
-	m.mu.Lock()
-	if !released {
-		nctx.refcount--
-	}
-
-	newCgID := nctx.podCgroupID
-	m.mu.Unlock()
-
-	if oldLink != nil {
-		_ = oldLink.Close() // swallow ENOENT
-	}
-
-	if oldCgID != newCgID {
-		nctx.mu.Lock()
-		delete(nctx.cgroupRecorders, oldCgID)
-		nctx.mu.Unlock()
-	}
-
-	return true, nil
+	// attachPodLink links the new attach BEFORE closing the old link
+	// (requires cgroup bpf_link multi-attach, Linux >= 5.7; the agent
+	// already needs links): closing first leaves a window with no egress
+	// filter on the pod cgroup while containers are running. On failure the
+	// old link and state stay in place, so the pod keeps its filter. It also
+	// hands the replaced sandbox's reference over to the new one (unless
+	// that was already released), so the count never dips mid-replacement
+	// and each SandboxChanged no longer leaks one.
+	return true, m.attachPodLink(nctx, podCgroup, info)
 }
 
 // attachPodLink performs the AttachCgroup call and stores pod-attach state
-// on nctx under m.mu. Refcount is incremented with it, for symmetry with
-// Detach.
+// on nctx under m.mu. It is the single owner of nctx.podCgroupLink: the link
+// it replaces (SandboxChanged, or a concurrent duplicate sandbox start) is
+// closed here, and a link created for a context that was torn down in the
+// meantime is closed instead of stored.
+//
+// Reference accounting: a sandbox holds one netns reference. If the context
+// already holds a live sandbox reference (podAttached and not released) the
+// new sandbox takes it over, so the count is unchanged; otherwise it adds
+// one, for symmetry with Detach.
 func (m *Manager) attachPodLink(nctx *NetnsContext, podCgroup string, info PodSandboxInfo) error {
 	start := time.Now()
 
+	m.mu.Lock()
+	gone := nctx.tornDown || nctx.closed
+	m.mu.Unlock()
+
+	if gone {
+		return errNetnsGone
+	}
+
 	link, err := nctx.ebpf.AttachCgroup(podCgroup)
 	if err != nil {
+		if m.netnsGone(nctx) {
+			return errNetnsGone
+		}
+
 		return fmt.Errorf("attach pod cgroup %s: %w", podCgroup, err)
 	}
 
 	cgID, idErr := m.platform.CgroupID(podCgroup)
 	if idErr != nil {
-		_ = link.Close()
+		closeLink(link)
 
 		return fmt.Errorf("get pod cgroup id: %w", idErr)
 	}
@@ -246,14 +256,43 @@ func (m *Manager) attachPodLink(nctx *NetnsContext, podCgroup string, info PodSa
 	// bookkeeping) and by other goroutines handling sibling events, so
 	// it is written under m.mu as well. Refcount moves with it.
 	m.mu.Lock()
+	if nctx.tornDown || nctx.closed {
+		m.mu.Unlock()
+		closeLink(link)
+
+		return errNetnsGone
+	}
+
+	oldLink := nctx.podCgroupLink
+	oldCgID := nctx.podCgroupID
+	holdsRef := nctx.podAttached && !nctx.podRefReleased
+
 	nctx.podCgroupLink = link
 	nctx.podCgroupID = cgID
+	nctx.podCgroupPath = podCgroup
+	nctx.podMissed = 0
 	nctx.podUID = info.PodUID
 	nctx.sandboxID = info.SandboxID
 	nctx.podRefReleased = false
+	nctx.podRefBackstop = false
 	nctx.podAttached = true
-	nctx.refcount++
+
+	if !holdsRef {
+		nctx.refcount++
+	}
 	m.mu.Unlock()
+
+	// The replaced link (if any) is closed only now that the new one is in
+	// place.
+	if oldLink != nil {
+		closeLink(oldLink)
+
+		if oldCgID != cgID {
+			nctx.mu.Lock()
+			delete(nctx.cgroupRecorders, oldCgID)
+			nctx.mu.Unlock()
+		}
+	}
 
 	// Egress is live at the pod cgroup before any user container runs, so
 	// arm the DNS attach-liveness signal here: leitwacht-initc (an init
@@ -325,10 +364,11 @@ func (m *Manager) detachPodSandboxRef(podUID, sandboxID string, backstop bool) {
 		return
 	}
 
-	if backstop {
-		target.podRefReleased = true
-	}
-
+	// Whoever releases the sandbox's reference (die event or backstop)
+	// marks it released, so the other one, a duplicate die, or a
+	// SandboxChanged that follows cannot release it a second time.
+	target.podRefReleased = true
+	target.podRefBackstop = backstop
 	target.refcount--
 	remaining := target.refcount
 	teardown := remaining == 0
@@ -338,8 +378,8 @@ func (m *Manager) detachPodSandboxRef(podUID, sandboxID string, backstop bool) {
 		go m.deferredTeardown(target)
 
 		teardown = false
-	} else if teardown && target.inode != 0 {
-		delete(m.netnsContexts, target.inode)
+	} else if teardown {
+		m.forgetNetnsLocked(target)
 	}
 
 	m.mu.Unlock()
@@ -363,4 +403,63 @@ func (m *Manager) detachPodSandboxRef(podUID, sandboxID string, backstop bool) {
 		"teardown", teardown,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
+}
+
+// staleSandboxMisses is how many consecutive ReapStalePodSandboxes sweeps
+// must find a sandbox's pod cgroup gone before its reference is released.
+const staleSandboxMisses = 2
+
+// ReapStalePodSandboxes releases the sandbox reference of every pod whose
+// cgroup no longer exists. A pod_sandbox_die event that was dropped under
+// event-stream backpressure would otherwise leave the context, its pod-level
+// link and its eBPF collection alive until the agent restarts. Call it from
+// the same periodic reconcile that recovers missed container exits. Two
+// consecutive misses are required (debounce against a cgroup that is only
+// briefly unreadable). Returns the number of sandboxes released.
+func (m *Manager) ReapStalePodSandboxes() int {
+	type cand struct {
+		podUID, sandboxID string
+	}
+
+	var stale []cand
+
+	m.mu.Lock()
+
+	for _, nctx := range m.netnsContexts {
+		if !nctx.podAttached || nctx.podRefReleased || nctx.podCgroupPath == "" || nctx.tornDown {
+			continue
+		}
+
+		id, err := m.platform.CgroupID(nctx.podCgroupPath)
+
+		switch {
+		case err == nil && id == nctx.podCgroupID:
+			nctx.podMissed = 0
+
+			continue
+		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+			// Permission or I/O trouble says nothing about the pod: never
+			// release on it.
+			m.logger.Debug("reconcile: pod cgroup stat failed; not treating as gone",
+				"pod_uid", nctx.podUID, "error", err)
+
+			nctx.podMissed = 0
+
+			continue
+		}
+
+		nctx.podMissed++
+		if nctx.podMissed >= staleSandboxMisses {
+			stale = append(stale, cand{podUID: nctx.podUID, sandboxID: nctx.sandboxID})
+		}
+	}
+	m.mu.Unlock()
+
+	for _, c := range stale {
+		m.logger.Warn("reconcile: pod cgroup is gone but sandbox die was never seen; releasing",
+			"pod_uid", c.podUID, "sandbox_id", truncID(c.sandboxID))
+		m.DetachPodSandbox(c.podUID, c.sandboxID)
+	}
+
+	return len(stale)
 }

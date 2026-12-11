@@ -14,7 +14,7 @@
 // See LICENSE (MPL-2.0) and NOTICE.
 module gitlab.com/leitwacht/leitwacht-agent
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/cilium/ebpf v0.22.0

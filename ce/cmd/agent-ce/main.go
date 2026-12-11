@@ -109,6 +109,9 @@ func main() {
 		log.Error("start enforcer", "error", err)
 		os.Exit(1)
 	}
+	if promReg != nil {
+		registerPodBackstopMetrics(promReg, mgr)
+	}
 	log.Info("enforcer ready", "credwatch_lsm", mgr.CredwatchLSMLoaded(), "proc_mem_lsm", mgr.ProcMemLSMLoaded(), "max_concurrent", cfg.MaxConcurrentEnf)
 
 	// BuildKit step attribution. No-op when LEITWACHT_CE_BUILDKIT_GRPC_ADDR
@@ -293,6 +296,51 @@ func hostnameOrFallback() string {
 	return h
 }
 
+// podBackstopCollector exposes the pod classification backstop and the
+// attached netns context count, reading one consistent snapshot per scrape.
+type podBackstopCollector struct {
+	mgr      *enforcer.Manager
+	detached *prometheus.Desc
+	ignored  *prometheus.Desc
+	netns    *prometheus.Desc
+	pods     *prometheus.Desc
+}
+
+func registerPodBackstopMetrics(reg prometheus.Registerer, mgr *enforcer.Manager) {
+	const ns = "leitwacht_ce"
+
+	reg.MustRegister(&podBackstopCollector{
+		mgr: mgr,
+		detached: prometheus.NewDesc(ns+"_pod_backstop_detached_total",
+			"Pods detached because they never produced a CI build container within the grace period.", nil, nil),
+		ignored: prometheus.NewDesc(ns+"_pods_ignored_total",
+			"Pods not attached because their sandbox lacks the runner's job labels (strict mode).", nil, nil),
+		netns: prometheus.NewDesc(ns+"_netns_contexts",
+			"Network namespace contexts currently attached (DNS proxy + eBPF).", nil, nil),
+		pods: prometheus.NewDesc(ns+"_pods_tracked",
+			"Pods tracked by the job-classification backstop, by class.", []string{"class"}, nil),
+	})
+}
+
+func (c *podBackstopCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.detached
+	ch <- c.ignored
+	ch <- c.netns
+	ch <- c.pods
+}
+
+func (c *podBackstopCollector) Collect(ch chan<- prometheus.Metric) {
+	st := c.mgr.PodBackstopStats()
+
+	ch <- prometheus.MustNewConstMetric(c.detached, prometheus.CounterValue, float64(st.Detached))
+	ch <- prometheus.MustNewConstMetric(c.ignored, prometheus.CounterValue, float64(st.PodsIgnored))
+	ch <- prometheus.MustNewConstMetric(c.netns, prometheus.GaugeValue, float64(st.NetnsContexts))
+	ch <- prometheus.MustNewConstMetric(c.pods, prometheus.GaugeValue, float64(st.JobPods), "job")
+	ch <- prometheus.MustNewConstMetric(c.pods, prometheus.GaugeValue, float64(st.UnknownPods), "unknown")
+	ch <- prometheus.MustNewConstMetric(c.pods, prometheus.GaugeValue, float64(st.NotJobPods), "not_job")
+	ch <- prometheus.MustNewConstMetric(c.pods, prometheus.GaugeValue, float64(st.IgnoredPods), "ignored")
+}
+
 func newEnforcer(cfg *config.Config, log *slog.Logger) (*enforcer.Manager, enforcer.CredwatchConfig, error) {
 	upstreams := splitTrim(cfg.DNSUpstream, ",")
 	trusted := parseTrustedCIDRs(cfg.TrustedCIDRs, log)
@@ -307,6 +355,8 @@ func newEnforcer(cfg *config.Config, log *slog.Logger) (*enforcer.Manager, enfor
 
 	mgr := enforcer.NewManager(log, cfg.MaxConcurrentEnf, upstreams, trusted, platform, credwatchCfg, enforcer.ProcMemConfig{Enabled: cfg.ProcMemEnabled})
 	mgr.NetnsGrace = cfg.NetnsGrace
+	mgr.PodJobGrace = cfg.PodJobGrace
+	mgr.RequireJobLabels = cfg.RequireJobLabels
 	mgr.IsDocker = cfg.ContainerRuntime == "docker"
 	mgr.AgentVersion = version.Version
 	mgr.BucketInterval = cfg.BucketInterval

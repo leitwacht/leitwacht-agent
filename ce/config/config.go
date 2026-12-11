@@ -57,6 +57,8 @@ type Config struct {
 	MaxConcurrentEnf    int
 	EventBuffer         int           // size of the watcher's event channel; back-pressures containerd subscriptions when full
 	NetnsGrace          time.Duration // how long a netns context survives after its last container detaches
+	RequireJobLabels    bool          // K8s: never attach pods whose sandbox lacks the runner's job labels
+	PodJobGrace         time.Duration // K8s: detach pods that never produce a build container within this long; 0 disables
 	FreezeTimeout       time.Duration // pre-attach container freeze budget; 0 disables the freeze
 	FreezeStateDir      string        // where freeze markers are persisted for crash recovery; empty = built-in default
 	BucketInterval      time.Duration
@@ -364,6 +366,17 @@ func Load() (*Config, error) {
 	}
 	c.NetnsGrace = grace
 
+	c.RequireJobLabels, err = envBool("LEITWACHT_CE_REQUIRE_JOB_LABELS", false)
+	if err != nil {
+		return nil, err
+	}
+
+	podGrace, err := envDuration("LEITWACHT_CE_POD_JOB_GRACE", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	c.PodJobGrace = podGrace
+
 	freeze, err := envDuration("LEITWACHT_CE_FREEZE_TIMEOUT", 5*time.Second)
 	if err != nil {
 		return nil, err
@@ -403,6 +416,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("LEITWACHT_CE_CONTAINER_RUNTIME = %q (must be docker|containerd)",
 			c.ContainerRuntime)
 	}
+	// containerd in the CRI namespace (k8s.io) is Kubernetes. Without a pod
+	// namespace filter the watcher inspects every pod on the node
+	// (kube-system, cluster DNS, ...), so it must be set explicitly. Plain
+	// containerd in another namespace (nerdctl, ctr) keeps "empty = no filter".
+	if c.ContainerRuntime == "containerd" && c.ContainerdNS == "k8s.io" && strings.Trim(strings.ReplaceAll(c.RunnerPodNamespace, ",", ""), " \t") == "" {
+		return errors.New("LEITWACHT_CE_RUNNER_POD_NAMESPACE is required with the containerd runtime in the k8s.io namespace (Kubernetes; LEITWACHT_CE_CONTAINER_RUNTIME, LEITWACHT_CE_CONTAINERD_NS) " +
+			"(helm value containerd.runnerPodNamespace): set it to the namespace(s) your CI job pods run in, " +
+			"comma-separated; empty would attach the agent to every pod on the node")
+	}
 	switch strings.ToLower(c.DefaultAction) {
 	case "allow", "block", "audit":
 	default:
@@ -439,6 +461,9 @@ func (c *Config) Validate() error {
 	}
 	if c.NetnsGrace < 0 {
 		return fmt.Errorf("LEITWACHT_CE_NETNS_GRACE = %s (must be >= 0)", c.NetnsGrace)
+	}
+	if c.PodJobGrace < 0 {
+		return fmt.Errorf("LEITWACHT_CE_POD_JOB_GRACE = %s (must be >= 0; 0 disables the backstop)", c.PodJobGrace)
 	}
 	if c.FreezeTimeout < 0 {
 		return fmt.Errorf("LEITWACHT_CE_FREEZE_TIMEOUT = %s (must be >= 0; 0 disables the pre-attach freeze)", c.FreezeTimeout)

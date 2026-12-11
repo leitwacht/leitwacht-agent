@@ -42,7 +42,9 @@ runtime: containerd
 containerd:
   socket: /run/containerd/containerd.sock
   namespace: k8s.io
-  # K8S namespace filter for runner containers, comma-separated for multiple namespaces.
+  # REQUIRED while namespace is k8s.io (Kubernetes). Namespace(s) the CI job pods run in, comma-separated. The
+  # chart refuses to render when empty: an empty filter would attach the
+  # agent to every pod on the node (kube-system, cluster DNS, ...).
   runnerPodNamespace: ""
 
 # Scope matching — sets the label / env that selects a YAML scope.
@@ -159,6 +161,24 @@ eventBuffer: 64
 # "netns context torn down after grace period" warnings paired with
 # missed-attach failures.
 netnsGrace: 30s
+# Kubernetes only. The agent attaches to every pod in the runner namespace.
+# A pod whose sandbox lacks the runner's job labels and that never starts a
+# build container (for example the runner manager pod sharing the namespace)
+# is detached after this long, so it stops holding a DNS proxy and eBPF
+# objects. Job-labelled pods are never detached. "0s" disables the backstop.
+# Raise it if image pulls on an older runner routinely exceed 15 minutes.
+podJobGrace: 15m
+# Strict job-pod mode (Kubernetes). Enable on GitLab Runner versions that
+# label job pods (job.runner.gitlab.com/id): keeps the runner manager and
+# any other pod in the namespace from being attached. A pod whose sandbox
+# lacks the labels is ignored (no DNS proxy, no eBPF, no timer). A container
+# carrying CI_PROJECT_PATH in such a pod is still attached (with a warning),
+# so a real build is never left unmonitored. Do NOT enable with runners that
+# predate the labels: the leitwacht-initc init container is a sibling that is
+# skipped in an unlabelled pod, never sees the attach signal and exits 1, so
+# the job fails closed (the build container never starts). The same happens
+# when kubelet recreates a sandbox and re-runs init containers.
+requireJobLabels: false
 # Pre-attach freeze (Docker/Podman runtime only; never on containerd/K8s,
 # which uses the leitwacht-initc gate). A container is frozen (cgroup v2 cgroup.freeze, runtime pause as fallback)
 # from its start event until egress enforcement is attached, so it cannot

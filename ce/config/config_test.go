@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -235,5 +236,70 @@ func TestLoadBuildkitTLSValidation(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestMain(m *testing.M) {
+	// The default runtime is containerd (Kubernetes), which requires a runner
+	// pod namespace; tests that do not care about it get a valid one.
+	_ = os.Setenv("LEITWACHT_CE_RUNNER_POD_NAMESPACE", "ci")
+
+	os.Exit(m.Run())
+}
+
+func TestLoadRunnerPodNamespaceRequiredOnKubernetes(t *testing.T) {
+	cases := []struct {
+		name, runtime, ns string
+		wantErr           bool
+	}{
+		{"k8s empty", "containerd", "", true},
+		{"k8s whitespace", "containerd", "  , ", true},
+		{"k8s set", "containerd", "gitlab-runner", false},
+		{"k8s multiple", "containerd", "a, b", false},
+		{"docker empty ok", "docker", "", false},
+	}
+
+	// plain containerd outside Kubernetes keeps "empty = no filter".
+	t.Run("plain containerd empty ok", func(t *testing.T) {
+		t.Setenv("LEITWACHT_CE_DNS_UPSTREAM", "10.0.0.2:53")
+		t.Setenv("LEITWACHT_CE_CONTAINER_RUNTIME", "containerd")
+		t.Setenv("LEITWACHT_CE_CONTAINERD_NS", "default")
+		t.Setenv("LEITWACHT_CE_RUNNER_POD_NAMESPACE", "")
+
+		if _, err := Load(); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+	})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LEITWACHT_CE_DNS_UPSTREAM", "10.0.0.2:53")
+			t.Setenv("LEITWACHT_CE_CONTAINER_RUNTIME", tc.runtime)
+			t.Setenv("LEITWACHT_CE_RUNNER_POD_NAMESPACE", tc.ns)
+
+			_, err := Load()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+
+			if err != nil && !strings.Contains(err.Error(), "LEITWACHT_CE_RUNNER_POD_NAMESPACE") {
+				t.Fatalf("error should name the variable: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadRequireJobLabelsAndPodJobGrace(t *testing.T) {
+	t.Setenv("LEITWACHT_CE_DNS_UPSTREAM", "10.0.0.2:53")
+
+	c, err := Load()
+	if err != nil || c.RequireJobLabels || c.PodJobGrace.Minutes() != 15 {
+		t.Fatalf("defaults: %+v err %v", c, err)
+	}
+
+	t.Setenv("LEITWACHT_CE_REQUIRE_JOB_LABELS", "true")
+
+	if c, err = Load(); err != nil || !c.RequireJobLabels {
+		t.Fatalf("RequireJobLabels = %v err %v", c.RequireJobLabels, err)
 	}
 }

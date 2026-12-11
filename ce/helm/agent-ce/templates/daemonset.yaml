@@ -59,10 +59,15 @@ spec:
               value: {{ .Values.containerd.socket | quote }}
             - name: LEITWACHT_CE_CONTAINERD_NS
               value: {{ .Values.containerd.namespace | quote }}
-            {{- if .Values.containerd.runnerPodNamespace }}
+            {{- if eq .Values.containerd.namespace "k8s.io" }}
+            - name: LEITWACHT_CE_RUNNER_POD_NAMESPACE
+              value: {{ required "containerd.runnerPodNamespace is required in the k8s.io containerd namespace (Kubernetes): set it to the namespace(s) your CI job pods run in, comma-separated (e.g. --set containerd.runnerPodNamespace=gitlab-runner). An empty value would attach the agent to every pod on the node." .Values.containerd.runnerPodNamespace | quote }}
+            {{- else if .Values.containerd.runnerPodNamespace }}
             - name: LEITWACHT_CE_RUNNER_POD_NAMESPACE
               value: {{ .Values.containerd.runnerPodNamespace | quote }}
             {{- end }}
+            - name: LEITWACHT_CE_REQUIRE_JOB_LABELS
+              value: {{ .Values.requireJobLabels | quote }}
             {{- end }}
             - name: LEITWACHT_CE_SCOPE_LABEL
               value: {{ .Values.scope.label | quote }}
@@ -127,6 +132,8 @@ spec:
               value: {{ .Values.eventBuffer | quote }}
             - name: LEITWACHT_CE_NETNS_GRACE
               value: {{ .Values.netnsGrace | quote }}
+            - name: LEITWACHT_CE_POD_JOB_GRACE
+              value: {{ .Values.podJobGrace | quote }}
             - name: LEITWACHT_CE_FREEZE_TIMEOUT
               value: {{ .Values.freezeTimeout | quote }}
             # Freeze markers must survive an agent container restart: keep

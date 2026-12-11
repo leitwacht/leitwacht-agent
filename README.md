@@ -111,7 +111,8 @@ KUBE_DNS_IP=$(kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.cluste
 helm install leitwacht-ce ./ce/helm/agent-ce \
   -n leitwacht --create-namespace \
   --set-file rules=examples/rules.yaml \
-  --set "dnsUpstream=${KUBE_DNS_IP}:53"
+  --set "dnsUpstream=${KUBE_DNS_IP}:53" \
+  --set "containerd.runnerPodNamespace=gitlab-runner"
 ```
 
 The full schema reference for `rules.yaml` lives in

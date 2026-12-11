@@ -170,11 +170,16 @@ type NetnsContext struct {
 	// skips the per-container AttachCgroup call. Per-container attribution
 	// is preserved because bpf_get_current_cgroup_id() returns the task's
 	// leaf cgroup, not the attached cgroup.
-	podAttached   bool
-	podCgroupLink CgroupLink
-	podCgroupID   uint64
-	podUID        string
-	sandboxID     string
+	podAttached bool
+	// podRefReleased is set (under Manager.mu) once the pod backstop has
+	// released the sandbox's netns reference while keeping the link open
+	// until refcount teardown. A later sandbox die or SandboxChanged must
+	// not release it a second time.
+	podRefReleased bool
+	podCgroupLink  CgroupLink
+	podCgroupID    uint64
+	podUID         string
+	sandboxID      string
 
 	ready    chan struct{}
 	initErr  error
@@ -336,6 +341,31 @@ type Manager struct {
 	// detaches. Allows sibling containers (e.g., build after init-permissions)
 	// to join the existing context. Zero means no grace period (immediate teardown).
 	NetnsGrace time.Duration
+
+	// PodJobGrace is how long a K8s pod that is not recognisably a CI job
+	// (no runner job labels on its sandbox) may stay attached without a
+	// build container joining before the agent detaches it. See
+	// pod_backstop.go. Zero disables the backstop.
+	PodJobGrace time.Duration
+
+	// RequireJobLabels is the opt-in strict mode: a K8s pod whose sandbox
+	// lacks the runner's job labels is never attached (see pod_backstop.go).
+	// A container with a ProjectPath in such a pod is still attached.
+	// No effect without a pod UID (Docker/Podman). Default false.
+	RequireJobLabels bool
+
+	// Pod classification state; podMu is a leaf lock (never held while
+	// taking mu or nctx.mu). See pod_backstop.go.
+	podMu       sync.Mutex
+	pods        map[string]*podState
+	podSeq      uint64
+	podGen      uint64
+	podsClosed  bool
+	podDetached atomic.Uint64
+	podIgnored  atomic.Uint64
+	// podBackstopHook is a test seam called between backstop steps.
+	podBackstopHook func(stage string)
+	podWG           sync.WaitGroup // in-flight backstop callbacks
 
 	// IsDocker indicates the agent is running with a Docker runtime.
 	// When true, the proxy chains upstream DNS through Docker's embedded
@@ -2345,6 +2375,8 @@ func (m *Manager) Count() int {
 // DetachAll detaches all active enforcers. Used during graceful shutdown
 // to clean up eBPF programs and nftables rules so containers recover DNS.
 func (m *Manager) DetachAll() []*DetachResult {
+	m.stopPodTimers()
+
 	// Signal background goroutines (deferredTeardown grace periods) to
 	// abort. sync.Once so calling DetachAll twice doesn't panic on
 	// double-close.

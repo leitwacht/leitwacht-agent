@@ -147,7 +147,16 @@ func (m *Manager) handleExistingPodSandbox(netnsIno uint64, podCgroup string, in
 		return false, nil
 	}
 
+	released := nctx.podRefReleased
+
 	if nctx.sandboxID == info.SandboxID {
+		if released {
+			// The backstop released this sandbox's reference but kept the
+			// link (late build container, same sandbox): take the
+			// reference back so the sandbox's die releases it normally.
+			nctx.refcount++
+			nctx.podRefReleased = false
+		}
 		m.mu.Unlock()
 		m.logger.Debug("duplicate pod_sandbox_start ignored", "sandbox_id", truncID(info.SandboxID))
 
@@ -185,7 +194,10 @@ func (m *Manager) handleExistingPodSandbox(netnsIno uint64, podCgroup string, in
 	// leaked one, so the netns context could never reach refcount 0 and
 	// was never torn down. The count never dips mid-replacement.
 	m.mu.Lock()
-	nctx.refcount--
+	if !released {
+		nctx.refcount--
+	}
+
 	newCgID := nctx.podCgroupID
 	m.mu.Unlock()
 
@@ -238,6 +250,7 @@ func (m *Manager) attachPodLink(nctx *NetnsContext, podCgroup string, info PodSa
 	nctx.podCgroupID = cgID
 	nctx.podUID = info.PodUID
 	nctx.sandboxID = info.SandboxID
+	nctx.podRefReleased = false
 	nctx.podAttached = true
 	nctx.refcount++
 	m.mu.Unlock()
@@ -266,6 +279,24 @@ func (m *Manager) attachPodLink(nctx *NetnsContext, podCgroup string, info PodSa
 // No-op if no nctx matches the sandboxID — recovery may emit pod_sandbox_die
 // for sandboxes that never produced a successful AttachPodSandbox.
 func (m *Manager) DetachPodSandbox(podUID, sandboxID string) {
+	m.releasePod(podUID, sandboxID)
+	m.detachPodSandbox(podUID, sandboxID)
+}
+
+// detachPodSandbox is the teardown half of DetachPodSandbox, also used by
+// the pod backstop (which keeps the pod's classification).
+func (m *Manager) detachPodSandbox(podUID, sandboxID string) {
+	m.detachPodSandboxRef(podUID, sandboxID, false)
+}
+
+// releasePodSandboxRef is the backstop's release of the sandbox's netns
+// reference. The pod link stays open until refcount teardown. Idempotent:
+// a later pod_sandbox_die (or SandboxChanged) will not release it again.
+func (m *Manager) releasePodSandboxRef(podUID, sandboxID string) {
+	m.detachPodSandboxRef(podUID, sandboxID, true)
+}
+
+func (m *Manager) detachPodSandboxRef(podUID, sandboxID string, backstop bool) {
 	start := time.Now()
 
 	m.mu.Lock()
@@ -284,6 +315,18 @@ func (m *Manager) DetachPodSandbox(podUID, sandboxID string) {
 		m.mu.Unlock()
 
 		return
+	}
+
+	if target.podRefReleased {
+		// The backstop already released this sandbox's reference. Nothing
+		// more to drop; teardown follows the remaining refcount.
+		m.mu.Unlock()
+
+		return
+	}
+
+	if backstop {
+		target.podRefReleased = true
 	}
 
 	target.refcount--

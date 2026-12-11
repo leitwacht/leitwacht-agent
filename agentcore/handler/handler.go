@@ -40,6 +40,37 @@ const (
 // truncID is the package-local alias for idutil.Trunc.
 var truncID = idutil.Trunc
 
+// Pod labels set by the GitLab Runner Kubernetes executor on CI job pods.
+// containerd (CRI) copies pod labels onto the sandbox (pause) container
+// only; app containers carry just the io.kubernetes.pod.* identity labels,
+// so a pod is classified from its sandbox event and remembered by pod UID.
+const (
+	labelRunnerJobID     = "job.runner.gitlab.com/id"
+	labelRunnerProjectID = "project.runner.gitlab.com/id"
+
+	labelPodUID       = "io.kubernetes.pod.uid"
+	labelPodName      = "io.kubernetes.pod.name"
+	labelPodNamespace = "io.kubernetes.pod.namespace"
+)
+
+// isJobPodLabels reports whether sandbox labels identify a runner job pod.
+func isJobPodLabels(labels map[string]string) bool {
+	_, job := labels[labelRunnerJobID]
+	_, project := labels[labelRunnerProjectID]
+
+	return job || project
+}
+
+// podMetaFromLabels extracts the pod identity from container/sandbox labels.
+// The UID is empty on Docker/Podman, which disables all pod logic.
+func podMetaFromLabels(labels map[string]string) enforcer.PodMeta {
+	return enforcer.PodMeta{
+		UID:       labels[labelPodUID],
+		Name:      labels[labelPodName],
+		Namespace: labels[labelPodNamespace],
+	}
+}
+
 // infoFromEvent projects the identity-bearing fields of a watcher event
 // onto the enforcer's ContainerInfo. The two structs intentionally stay
 // separate (one is the watcher's input shape, the other the enforcer's
@@ -332,6 +363,13 @@ func (h *Handler) HandleStart(ctx context.Context, ev watcher.ContainerEvent) {
 		"project", ev.ProjectPath,
 		"job_id", ev.JobID,
 	)
+
+	// A build container (non-empty ProjectPath) proves the pod is a CI job:
+	// cancel the pod backstop before anything else so it can never detach a
+	// pod whose build container is mid-attach.
+	if ev.ProjectPath != "" {
+		h.Enforcer.ObservePodBuild(podMetaFromLabels(ev.Labels))
+	}
 
 	// Close the pre-attach window first. Docker and Podman only (see
 	// freezeBeforeAttach; never containerd/K8s): there is no pod sandbox, so without a freeze the job runs
@@ -653,13 +691,31 @@ func (h *Handler) HandlePodSandboxStart(_ context.Context, ev watcher.ContainerE
 		"pod_name", ev.Labels["io.kubernetes.pod.name"],
 	)
 
-	//nolint:contextcheck // initNetnsContext outlives the per-event context; uses context.Background internally
-	err := h.Enforcer.AttachPodSandbox(enforcer.PodSandboxInfo{
+	// Classify from the sandbox's labels (the only container that carries
+	// pod labels). Unknown pods are attached as before; the enforcer's
+	// backstop detaches them if no build container ever joins.
+	meta := enforcer.PodMeta{
+		UID:       ev.PodUID,
+		Name:      ev.Labels[labelPodName],
+		Namespace: ev.Labels[labelPodNamespace],
+	}
+
+	info := enforcer.PodSandboxInfo{
 		PodUID:     ev.PodUID,
 		SandboxID:  ev.ContainerID,
 		PID:        ev.PID,
 		CgroupPath: ev.CgroupPath,
-	})
+	}
+
+	if !h.Enforcer.ObservePodSandbox(meta, info, isJobPodLabels(ev.Labels)) {
+		h.Logger.Debug("sandbox of a pod not attached as a job (detached or ignored); not attaching",
+			"sandbox_id", truncID(ev.ContainerID), "pod_uid", ev.PodUID)
+
+		return
+	}
+
+	//nolint:contextcheck // initNetnsContext outlives the per-event context; uses context.Background internally
+	err := h.Enforcer.AttachPodSandbox(info)
 	if err != nil {
 		h.Logger.Warn("attach pod sandbox failed",
 			"sandbox_id", truncID(ev.ContainerID),
@@ -693,7 +749,11 @@ func (h *Handler) HandleSiblingStart(_ context.Context, ev watcher.ContainerEven
 	)
 
 	//nolint:contextcheck // context.Background() intentional — outlives caller
-	err := h.Enforcer.PrepareNetns(ev.ContainerID, ev.PID, ev.CgroupPath)
+	skipped, err := h.Enforcer.PrepareSiblingNetns(podMetaFromLabels(ev.Labels), ev.ContainerID, ev.PID, ev.CgroupPath)
+	if skipped {
+		return
+	}
+
 	if err != nil {
 		h.Logger.Warn("prepare netns for sibling failed",
 			"container_id", truncID(ev.ContainerID), "error", err)

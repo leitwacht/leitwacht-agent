@@ -202,6 +202,83 @@ of these sleepers concurrently. Raising the grace to minutes amplifies
 this — typically fine, but worth knowing if you're tuning at high
 throughput.
 
+## `LEITWACHT_CE_POD_JOB_GRACE`
+
+Kubernetes only. The agent attaches to every pod in the runner
+namespace, including pods that are not CI jobs (for example the runner
+manager, which shares the namespace). Pods are classified from their
+sandbox labels when the sandbox starts:
+
+- **job** — the sandbox carries `job.runner.gitlab.com/id` (or
+  `project.runner.gitlab.com/id`). Attached normally, never timed out.
+- **unknown** — no such labels (manager pod, an older runner that does
+  not set them, a sibling whose sandbox was never seen). Attached
+  normally, provisionally.
+
+If no build container (a `start` event with `CI_PROJECT_PATH`) joins an
+unknown pod within `LEITWACHT_CE_POD_JOB_GRACE` (default 15m, `0`
+disables), the agent detaches its siblings and pod-sandbox link (DNS
+proxy, redirect and eBPF objects are released) and ignores further
+`sibling_start` events for that pod. A build container that arrives
+later is still attached normally and clears the mark. State is dropped
+on `pod_sandbox_die`.
+
+When a build container does arrive for a pod the backstop already
+detached, the agent first redoes the pod-level sandbox attach (if the
+sandbox is still alive) so the build container gets the same pod-cgroup
+coverage as a normal job pod; if that fails it falls back to the
+per-container attach and never blocks the build's own attach.
+
+Residual gaps: siblings skipped or detached by the backstop are not
+re-attached individually (the build container's attach covers the netns).
+If an init container needs the DNS attach signal for longer than the
+grace, the pod is detached first and the init gate fails closed; raise
+the grace for such setups. A pod whose sandbox lacks job labels and
+whose build container starts after the grace has an unmonitored gap
+until it starts.
+
+Logs: `pod classified`, `pod never became a CI job within the grace
+period; detaching`. Metrics (CE, Prom enabled):
+`leitwacht_ce_pod_backstop_detached_total`, `leitwacht_ce_pods_tracked{class}`,
+`leitwacht_ce_netns_contexts`. Docker/Podman has no pods; unchanged.
+
+## `LEITWACHT_CE_REQUIRE_JOB_LABELS` (strict job-pod mode)
+
+Opt-in (default `false`, helm `requireJobLabels`). Enable it on GitLab
+Runner versions that label job pods (`job.runner.gitlab.com/id`): a pod
+whose sandbox carries neither job label is **ignored** — no sandbox
+attach, its siblings are skipped, no timer, no state beyond a bounded
+"ignored" mark cleared on sandbox die. This keeps the runner manager and
+any other pod in the namespace from being attached at all. It is logged
+once per pod at Info (`pod ignored: not attached`, `reason="no job
+labels"`) and counted in `leitwacht_ce_pods_ignored_total`.
+
+Edge cases:
+
+- A container with `CI_PROJECT_PATH` in an ignored pod is still attached
+  through the normal path (with a Warn), and the pod's sandbox is attached
+  at that point. Strict mode never leaves a real build container
+  unmonitored.
+- A sibling whose sandbox was never seen cannot be classified: it is
+  attached provisionally under the grace backstop (Debug log).
+- Docker/Podman (no pod UID): no effect.
+
+Do not enable it with runners that predate the labels: the
+`leitwacht-initc` init container is a sibling and is skipped in an
+unlabelled pod, so it never sees the attach signal and exits 1; the job
+fails closed and the build container never starts. The same applies when
+kubelet recreates a sandbox and re-runs init containers.
+
+## `LEITWACHT_CE_RUNNER_POD_NAMESPACE` (required on Kubernetes)
+
+With the containerd runtime in the CRI namespace (`LEITWACHT_CE_CONTAINERD_NS`
+= `k8s.io`, the default, i.e. Kubernetes) the runner pod namespace(s) must
+be set (comma-separated). An empty value would attach the agent to every
+pod on the node, so CE refuses to start and the helm chart refuses to
+render. Docker/Podman, and plain containerd outside Kubernetes (another
+containerd namespace, e.g. `nerdctl`/`ctr`), are unaffected: empty still
+means no filter there.
+
 ## Other observability counters
 
 - `leitwacht_ce_webhook_dropped_total` — webhook reports dropped
@@ -229,6 +306,7 @@ mid-flush and the final bucket is lost. Either lower
 | `LEITWACHT_CE_EVENT_BUFFER`   | 64      | `event_channel_depth` pegged              | Memory pressure on tiny nodes |
 | `LEITWACHT_CE_MAX_CONCURRENT` | 64      | `ErrMaxConcurrent` in logs                | OOMKilled at scale (rare)    |
 | `LEITWACHT_CE_NETNS_GRACE`    | 30s     | "torn down after grace period" warnings   | nctx leaks; many `deferredTeardown` sleepers under churn |
+| `LEITWACHT_CE_POD_JOB_GRACE`  | 15m     | Slow image pulls on an older runner; job pods unmonitored | `0` disables the backstop (manager pod stays attached) |
 | `LEITWACHT_CE_FREEZE_TIMEOUT` | 5s      | "pre-attach freeze failed" in logs         | `0` disables the freeze (job runs unfiltered until attach completes) |
 | `LEITWACHT_CE_FREEZE_STATE_DIR` | /run/leitwacht/frozen | n/a | Must survive an agent restart; used to thaw containers a crashed agent left frozen |
 | `LEITWACHT_CE_BUCKET_INTERVAL`| 5m      | Want fresher data in reports              | `DetachAll` shutdown wait too long for kubelet grace period |
